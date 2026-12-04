@@ -44,12 +44,13 @@ function ensureLocation(id) {
   if (/[\u0000-\u001f\u007f]/.test(id) || id !== id.trim()) fail('INVALID_INPUT', '存放地點格式不正確')
 }
 const qtyAt = (inv, p, l) => inv.find((r) => r.product_id === p && r.location_id === l)?.quantity ?? 0
-function setQty(inv, p, l, q, now) {
+// keepZero＝歸零時那一列留著（出貨、損壞到 0 的品項繼續留在清單原位）；否則歸零的列直接移除
+function setQty(inv, p, l, q, now, keepZero = false) {
   const i = inv.findIndex((r) => r.product_id === p && r.location_id === l)
   if (i >= 0) {
-    if (q === 0) inv.splice(i, 1)
+    if (q === 0 && !keepZero) inv.splice(i, 1)
     else Object.assign(inv[i], { quantity: q, last_updated: now })
-  } else if (q !== 0) inv.push({ product_id: p, location_id: l, quantity: q, last_updated: now })
+  } else if (q !== 0 || keepZero) inv.push({ product_id: p, location_id: l, quantity: q, last_updated: now })
 }
 
 function applyTx(db, tx, when = new Date()) {
@@ -83,7 +84,7 @@ function applyTx(db, tx, when = new Date()) {
     ensureLocation(tx.location_id)
     const before = qtyAt(inv, tx.product_id, tx.location_id)
     if (before < tx.quantity) fail('INSUFFICIENT_STOCK', `庫存不足！當前庫位剩餘 ${before} 件，不可${verb} ${tx.quantity} 件`)
-    setQty(inv, tx.product_id, tx.location_id, before - tx.quantity, now)
+    setQty(inv, tx.product_id, tx.location_id, before - tx.quantity, now, true)
     push(action, tx.product_id, name, tx.location_id, -tx.quantity, before - tx.quantity, reason, tx.note)
   }
   const extra = {}
@@ -141,7 +142,10 @@ function applyTx(db, tx, when = new Date()) {
         push('TRANSFER', pid, name, from, -q, 0, `移除存放地點：移至 ${locName(to)}`, tx.note)
         push('TRANSFER', pid, name, to, q, toAfter, `移除存放地點：由 ${locName(from)} 移入`, tx.note)
       }
-      for (let i = inv.length - 1; i >= 0; i--) if (inv[i].location_id === from) inv.splice(i, 1)
+      // 數量為 0 的列：那個品項在別的地點還有列就直接拿掉；只剩這一列時跟著搬到新地點
+      const empties = inv.filter((r) => r.location_id === from && r.quantity === 0).map((r) => r.product_id)
+      for (let i = inv.length - 1; i >= 0; i--) if (inv[i].location_id === from && inv[i].quantity >= 0) inv.splice(i, 1)
+      for (const pid of empties) if (!inv.some((r) => r.product_id === pid)) setQty(inv, pid, to, 0, now, true)
       // 註記與排列順序跟著搬；記下移除時間，之後建議清單不再出現這個地點
       const remarks = []
       for (const r of db.remarks) {
@@ -173,6 +177,15 @@ function applyTx(db, tx, when = new Date()) {
       extra.row_order = rowOrder
       break
     }
+    case 'REMOVE_EMPTY': {
+      // 把數量為 0 的列從清單移除；location_id 省略＝這個品項所有數量為 0 的列
+      const hit = (r) => r.product_id === tx.product_id && (tx.location_id == null || r.location_id === tx.location_id)
+      if (inv.some((r) => hit(r) && r.quantity > 0)) fail('IN_USE', '還有庫存，不能從清單移除；請先出貨或登記損壞')
+      const before = inv.length
+      for (let i = inv.length - 1; i >= 0; i--) if (hit(inv[i]) && inv[i].quantity === 0) inv.splice(i, 1)
+      if (inv.length === before) fail('NOT_FOUND', '清單上找不到這一列，可能已經移除')
+      break
+    }
     default:
       fail('INVALID_INPUT', `不支援的交易類型：${tx.kind}`)
   }
@@ -197,7 +210,7 @@ function applyTx(db, tx, when = new Date()) {
 
 function seedDemo() {
   const db = emptyProject(DEFAULT_PROJECT)
-  const names = ['活動海報 A2', '角色壓克力立牌', '紀念徽章（金）', '紀念徽章（銀）', '透明貼紙組', '明信片套組', '帆布提袋', '限量 T 恤 M', '限量 T 恤 L', '展示用背板', '資料夾 A4', '掛軸（大）']
+  const names = ['活動海報 A2', '角色壓克力立牌', '紀念徽章（金）', '紀念徽章（銀）', '透明貼紙組', '明信片套組', '帆布提袋', '限量 T 恤 M', '限量 T 恤 L', '展示用背板', '資料夾 A4', '掛軸（大）', '活動手冊']
   names.forEach((name, i) => db.products.push({ id: `PROD-${pad(i + 1, 3)}`, name, first_qty: 0, created_at: isoUtc(new Date(Date.now() - 20 * 864e5)) }))
   const pid = (i) => `PROD-${pad(i, 3)}`
   const at = (daysAgo, h, m = 0) => {
@@ -250,6 +263,9 @@ function seedDemo() {
   out(0, 10, 5, 'A 櫃', 24)
   out(0, 11, 6, '後倉第二排', 18)
   dmg(0, 11, 12, '後倉第二排', 1, '道具受損')
+  // 出貨到 0：留在庫存清單上（數量 0），可以按「移除」拿掉
+  inb(9, 10, 13, '', 40)
+  out(3, 11, 13, '', 40)
   // 曾經用過、現在沒有庫存的地點
   inb(12, 16, 10, '舊倉庫', 4)
   mov(8, 10, 10, '舊倉庫', '後倉第二排', 4)

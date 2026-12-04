@@ -32,11 +32,14 @@ const spread = computed(() => {
   return m
 })
 
-/** 所有有庫存的列（每個品項＋存放地點一列，未套搜尋），依自訂順序排列；total 是不分地點的總數 */
+/**
+ * 清單上所有的列（每個品項＋存放地點一列，未套搜尋），依自訂順序排列；total 是不分地點的總數。
+ * 出貨、損壞到 0 的列也在裡面（數量 0，留在原本的位置），要拿掉得按那一列的「移除」。
+ */
 const allRows = computed(() =>
   rowOrder.sort(
     stock.inventory
-      .filter((r) => r.quantity > 0)
+      .filter((r) => r.quantity >= 0)
       .map((r) => ({
         ...r,
         name: products.get(r.product_id)?.name ?? r.product_id,
@@ -81,7 +84,7 @@ watch(
 const hit = (r, k) => r.name.toLowerCase().includes(k) || r.remark.toLowerCase().includes(k)
 
 /**
- * 依地點：每個有庫存的存放地點各自一區（依名稱排序、「未指定」排最後）。
+ * 依地點：清單上每個存放地點各自一區（依名稱排序、「未指定」排最後）。
  * 搜尋的字和地點名稱相符時那個地點整區都顯示；沒有符合的列的地點不顯示。
  */
 const sections = computed(() => {
@@ -104,7 +107,8 @@ const sections = computed(() => {
 
 /**
  * 品項總數：同一個品項合成一列（數量是各地點加總），順序照該品項排最前面的那一列。
- * where 是各地點的數量（依地點名稱）；放在好幾個地點的品項另有 locs（數量多的在前），操作時在視窗裡選地點。
+ * where 是各地點的數量（依地點名稱）；multi＝清單上有好幾個地點的列（註記是各地點各一則）；
+ * 有庫存的地點不只一個時另有 locs（數量多的在前），操作時在視窗裡選地點。
  */
 const mergedAll = computed(() => {
   const by = new Map()
@@ -126,8 +130,16 @@ const mergedAll = computed(() => {
       m.location_id = m.parts[0].location_id
       m.remark = m.parts[0].remark
     } else {
-      m.location_id = null // 好幾個地點
-      m.locs = [...m.parts].sort((a, b) => b.quantity - a.quantity).map((p) => ({ location_id: p.location_id, quantity: p.quantity }))
+      m.multi = true
+      // 操作時用哪個地點：只有一個地點有庫存就是那裡；好幾個地點有庫存時在視窗裡選（null）；
+      // 全部都是 0 時用排最前面的那個地點（再入庫預設放回那裡）
+      const stocked = m.parts.filter((p) => p.quantity > 0).sort((a, b) => b.quantity - a.quantity)
+      if (stocked.length > 1) {
+        m.location_id = null
+        m.locs = stocked.map((p) => ({ location_id: p.location_id, quantity: p.quantity }))
+      } else {
+        m.location_id = (stocked[0] ?? m.where[0]).location_id
+      }
       const notes = m.where.filter((p) => p.remark)
       m.remark = notes.length === 1 ? notes[0].remark : notes.map((p) => `${locLabel(p.location_id)}：${p.remark}`).join('；')
     }
@@ -283,6 +295,38 @@ function openTx(mode, r) {
 // 沒有用存放地點的專案不提地點
 const outTitle = '出貨，或把這裡的庫存改放到其他地點'
 
+/* ---- 數量是 0 的列：出貨、損壞到 0 之後留在清單原本的位置；用不到了可以按「移除」從清單拿掉 ---- */
+const removingRow = ref('')
+async function removeEmptyRow(r) {
+  if (project.readOnly) return ui.error('資料檔異常，目前為唯讀模式')
+  if (removingRow.value) return
+  removingRow.value = rowKey(r)
+  try {
+    // 品項總數的一列代表這個品項所有地點的列（這時全部都是 0）；依地點的一列只拿掉那個地點的
+    await stock.removeEmpty(r.product_id, r.merged ? undefined : r.location_id)
+    ui.ok(`已從清單移除：${r.name}（歷史紀錄還在，之後再入庫就會重新出現）`)
+  } catch (err) {
+    ui.error(err)
+  } finally {
+    removingRow.value = ''
+  }
+}
+
+/* ---- 剛入庫完從入庫頁過來（ui.go('inventory', { focus })）：捲到那一列並閃一下，一眼看到剛入庫的是哪一筆 ---- */
+const flash = ref(null) // { product_id, location_id }
+const isFlash = (r) => !!flash.value && r.product_id === flash.value.product_id && (r.merged || r.location_id === flash.value.location_id)
+let flashTimer = 0
+onMounted(async () => {
+  const f = ui.params?.focus
+  if (!f?.product_id) return
+  ui.params = {} // 只用一次：換專案、重新進來時不會又閃一次
+  flash.value = { product_id: f.product_id, location_id: f.location_id ?? '' }
+  await nextTick()
+  document.querySelector('tr.is-new')?.scrollIntoView({ block: 'center' })
+  flashTimer = setTimeout(() => (flash.value = null), 2600)
+})
+onBeforeUnmount(() => clearTimeout(flashTimer))
+
 /* ---- 移除存放地點 ---- */
 const removing = ref(null) // 要移除的地點名稱
 function askRemove(name) {
@@ -300,7 +344,7 @@ function closeRemove() {
 const editing = ref('')
 const draft = ref('')
 async function editRemark(r) {
-  if (project.readOnly || r.locs) return
+  if (project.readOnly || r.multi) return
   editing.value = rowKey(r)
   draft.value = r.remark
   await nextTick()
@@ -548,7 +592,7 @@ async function exportCsv() {
                 v-for="r in b.rows"
                 :key="rowKey(r)"
                 :ref="(el) => setRowEl(rowKey(r), el)"
-                :class="sorting?.key === rowKey(r) ? 'is-lifted' : ''"
+                :class="[sorting?.key === rowKey(r) ? 'is-lifted' : '', isFlash(r) ? 'is-new' : '', r.quantity ? '' : 'is-empty']"
                 @pointerdown="onRowDown($event, rowKey(r), b.group)"
               >
                 <td class="py-3 pr-0 pl-3">
@@ -561,10 +605,14 @@ async function exportCsv() {
                   </button>
                 </td>
                 <td class="py-3">
-                  <span class="text-[16.5px] leading-snug font-semibold break-words">{{ r.name }}</span>
+                  <span class="row-name text-[16.5px] leading-snug font-semibold break-words">{{ r.name }}</span>
                 </td>
-                <!-- 依地點：這個地點的數量；品項總數：各地點加總 -->
-                <td class="num py-3 pr-4 pl-2 text-right text-[20px] whitespace-nowrap" :title="narrow ? `最後異動：${fmtTime(r.last_updated)}` : ''">{{ fmtInt(r.quantity) }}</td>
+                <!-- 依地點：這個地點的數量；品項總數：各地點加總。出貨、損壞到 0 的列留在原位，數字變淡 -->
+                <td
+                  class="num py-3 pr-4 pl-2 text-right text-[20px] whitespace-nowrap"
+                  :class="r.quantity ? '' : 'text-mute'"
+                  :title="[r.quantity ? '' : '目前沒有庫存', narrow ? `最後異動：${fmtTime(r.last_updated)}` : ''].filter(Boolean).join('・')"
+                >{{ fmtInt(r.quantity) }}</td>
                 <!-- 依地點：不分地點的總數；不只放在這裡時，按「N 個地點」看各地點各有幾件 -->
                 <td v-if="view === 'loc'" class="py-3 pr-2 pl-4">
                   <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -589,6 +637,7 @@ async function exportCsv() {
                       :key="p.location_id"
                       type="button"
                       class="chip"
+                      :class="p.quantity ? '' : 'opacity-60'"
                       :title="`${locLabel(p.location_id)} ${fmtInt(p.quantity)} 件（點一下只看這個地點）`"
                       @click="ui.invLoc = p.location_id"
                     >
@@ -611,7 +660,7 @@ async function exportCsv() {
                   />
                   <!-- 放在好幾個地點：註記是各地點各一則，這裡只顯示合起來的內容；點一下到「依地點」分別編輯 -->
                   <button
-                    v-else-if="r.locs"
+                    v-else-if="r.multi"
                     type="button"
                     class="w-full truncate rounded-full px-3 py-1.5 text-left text-[14px] hover:bg-hover"
                     :class="r.remark ? 'text-ink-2' : 'text-mute'"
@@ -629,10 +678,26 @@ async function exportCsv() {
                 </td>
                 <td v-if="!narrow" class="num px-3 py-3 text-[13.5px] whitespace-nowrap text-mute" :title="fmtTime(r.last_updated)">{{ fmtShort(r.last_updated) }}</td>
                 <td class="px-2 py-3">
-                  <div class="flex justify-center gap-1 whitespace-nowrap">
+                  <!-- 三格等寬：沒有庫存的列「移除」佔後兩格，「入庫」才會和上下各列對齊 -->
+                  <div class="mx-auto grid w-max grid-cols-3 gap-1 whitespace-nowrap">
                     <button type="button" class="act" style="--tone: var(--color-go)" @click="openTx('in', r)">入庫</button>
-                    <button type="button" class="act" style="--tone: var(--color-accent)" :title="outTitle" @click="openTx('out', r)">出庫</button>
-                    <button type="button" class="act" style="--tone: var(--color-signal)" @click="openTx('damage', r)">損壞</button>
+                    <template v-if="r.quantity > 0">
+                      <button type="button" class="act" style="--tone: var(--color-accent)" :title="outTitle" @click="openTx('out', r)">出庫</button>
+                      <button type="button" class="act" style="--tone: var(--color-signal)" @click="openTx('damage', r)">損壞</button>
+                    </template>
+                    <!-- 沒有庫存的列：沒有東西可以出庫、損壞，改成可以把這一列從清單拿掉 -->
+                    <button
+                      v-else
+                      type="button"
+                      class="act col-span-2 gap-1"
+                      style="--tone: var(--color-mute)"
+                      title="這一列目前沒有庫存：用不到了可以從清單移除（歷史紀錄還在，之後再入庫就會重新出現）"
+                      :disabled="removingRow === rowKey(r)"
+                      @click="removeEmptyRow(r)"
+                    >
+                      <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+                      移除
+                    </button>
                   </div>
                 </td>
               </tr>
@@ -642,7 +707,7 @@ async function exportCsv() {
       </section>
     </div>
 
-    <!-- 用過、但現在沒有庫存的地點：還會出現在選擇清單裡，可以在這裡移除 -->
+    <!-- 用過、但現在清單上沒有任何一列的地點：還會出現在選擇清單裡，可以在這裡移除 -->
     <section v-if="stock.emptyLocations.length" class="panel mt-6 px-6 py-5">
       <h2 class="card-title">沒有庫存的存放地點</h2>
       <p class="mt-1 text-[13px] text-mute">這些地點以前用過，還會出現在選擇清單裡；用不到的可以移除。</p>
@@ -690,5 +755,24 @@ button.chip {
 }
 button.chip:hover {
   background: var(--color-hover);
+}
+
+/* 出貨、損壞到 0 還留在清單上的列：品項名稱淡一點，和有庫存的分得出來 */
+tr.is-empty .row-name {
+  color: var(--color-ink-2);
+  font-weight: 500;
+}
+
+/* 剛入庫的那一列：綠色底閃一下再淡掉 */
+@keyframes row-new {
+  from {
+    background: color-mix(in oklab, var(--color-go) 34%, transparent);
+  }
+  to {
+    background: transparent;
+  }
+}
+.table-base tbody tr.is-new td {
+  animation: row-new 2.4s ease-out;
 }
 </style>

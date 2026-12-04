@@ -4,6 +4,7 @@ import PageHeader from '../components/PageHeader.vue'
 import ProductPicker from '../components/ProductPicker.vue'
 import ComboField from '../components/ComboField.vue'
 import QtyHint from '../components/QtyHint.vue'
+import DefaultQty from '../components/DefaultQty.vue'
 import QtyPreview from '../components/QtyPreview.vue'
 import { useProductStore } from '../stores/products'
 import { useStockStore } from '../stores/stock'
@@ -34,21 +35,36 @@ const problem = computed(() => (loc.value.length > 50 ? '存放地點請在 50 �
 const canSubmit = computed(() => !busy.value && !project.readOnly && !!selected.value && !!qty.value && !problem.value)
 const toneStyle = { '--tone': 'var(--color-go)', '--tone-fg': 'var(--color-on-go)' }
 
-// 預設數量：第一次入庫的數量
+// 預設數量：這個品項記住的數量（第一次入庫時記下，可以在數量欄下面更改）
 function autoQty() {
   const p = products.get(productId.value)
   return p?.first_qty > 0 ? String(p.first_qty) : ''
 }
-const qtyNote = computed(() => (productId.value && products.get(productId.value)?.first_qty > 0 ? '已帶入第一次入庫的數量' : ''))
+// 自己改過數量之後，換品項、改品項名稱都不再自動帶入
+const qtyTouched = ref(false)
 
+// 品項欄是可以直接打字的名稱：和既有品項同名＝那個品項，否則＝要新增的品項（每打一個字都會通知）
 function onSelect(sel) {
   selected.value = sel
-  qtyText.value = autoQty()
+  if (!qtyTouched.value) qtyText.value = autoQty()
 }
 
+// 名稱清空了：重新開始，數量也清掉
 function onClear() {
   selected.value = null
   qtyText.value = ''
+  qtyTouched.value = false
+}
+
+// 名稱欄按 Enter：接著填數量
+function focusQty() {
+  qtyInput.value?.focus()
+  qtyInput.value?.select()
+}
+
+// 改了預設數量：還沒自己動過數量欄的話，跟著帶入新的數字
+function onDefaultChanged(n) {
+  if (!qtyTouched.value) qtyText.value = String(n)
 }
 
 // 右邊「目前存放位置」點一下：填進存放地點
@@ -77,10 +93,9 @@ async function submit() {
     })
     const where = loc.value || stock.usesLocations ? `（${locLabel(loc.value)}）` : ''
     ui.ok(`已入庫：${name} ${fmtInt(qty.value)} 件${where}`)
-    selected.value = null
-    location.value = ''
-    qtyText.value = ''
-    note.value = ''
+    // 入庫完直接到庫存清單，並標出剛入庫的那一列；清單正在只看別的地點時改回全部地點，才看得到
+    if (ui.invLoc !== null && ui.invLoc !== loc.value) ui.invLoc = null
+    ui.go('inventory', { focus: { product_id: id, location_id: loc.value } })
   } catch (err) {
     ui.error(err)
   } finally {
@@ -92,10 +107,10 @@ async function submit() {
 async function applyParams(p) {
   const item = p?.productId ? products.get(p.productId) : null
   if (!item) return
+  qtyTouched.value = false
   onSelect({ id: item.id, name: item.name, isNew: false })
   await nextTick()
-  qtyInput.value?.focus()
-  qtyInput.value?.select()
+  focusQty()
 }
 onMounted(() => applyParams(ui.params))
 // 已經在入庫頁時又被帶品項過來（同一頁不會重新載入，所以另外接）
@@ -108,11 +123,11 @@ watch(
 </script>
 
 <template>
-  <PageHeader title="入庫" hint="選擇品項或輸入新品項名稱 → 確認數量 → 按 Enter 或「確認入庫」；要把現有庫存換個地點放，請到「出庫/損壞」選「改變地點」" />
+  <PageHeader title="入庫" hint="選擇品項或輸入新品項名稱（點選既有品項後可以直接改名稱，新增相近的品項）→ 確認數量 → 按 Enter 或「確認入庫」，完成後會到庫存清單；要把現有庫存換個地點放，請到「出庫/損壞」選「改變地點」" />
 
   <div class="grid max-w-5xl grid-cols-5 gap-6">
     <form class="panel col-span-3 space-y-6 p-7" :style="toneStyle" @submit.prevent="submit">
-      <ProductPicker ref="picker" :selected="selected" allow-create @select="onSelect" @clear="onClear" />
+      <ProductPicker ref="picker" :selected="selected" allow-create free-text @select="onSelect" @clear="onClear" @enter="focusQty" />
 
       <div>
         <label class="field-label" for="in-loc">存放地點 <span class="font-normal text-mute">（可不填）</span></label>
@@ -136,12 +151,11 @@ watch(
             v-model="qtyText"
             class="field num h-12 text-lg"
             placeholder="可輸入算式，如 12*5"
+            @input="qtyTouched = true"
           />
-          <QtyHint :text="qtyText" class="mt-1 pl-1">
-            <template v-if="qtyNote" #default>
-              <p class="text-[12.5px] text-mute">{{ qtyNote }}</p>
-            </template>
-          </QtyHint>
+          <QtyHint :text="qtyText" class="mt-1 pl-1" />
+          <!-- 這個品項自動帶入的數量，可以在這裡更改 -->
+          <DefaultQty v-if="productId" :product-id="productId" class="mt-1.5 pl-1" @changed="onDefaultChanged" />
         </div>
         <div>
           <label class="field-label" for="in-note">備註</label>

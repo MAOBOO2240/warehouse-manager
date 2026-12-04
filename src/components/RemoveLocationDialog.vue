@@ -31,6 +31,8 @@ const items = computed(() =>
   ),
 )
 const totalQty = computed(() => items.value.reduce((t, r) => t + r.quantity, 0))
+/** 這個地點數量為 0、還留在清單上的品項有幾個（出貨、損壞到 0 的） */
+const zeroCount = computed(() => stock.inventory.filter((r) => r.location_id === props.location && r.quantity === 0).length)
 const hasStock = computed(() => items.value.length > 0)
 
 // 庫存改放到哪裡：none＝未指定（不設定地點）；other＝自己輸入或選一個其他地點
@@ -147,6 +149,9 @@ async function submit() {
 
       <p v-if="hasStock" class="pl-1 text-[12.5px] leading-relaxed text-mute">庫存數量不會改變；歷史紀錄會保留，並為每個品項記下一筆移出、一筆移入。註記會跟著搬過去。</p>
       <p v-else class="pl-1 text-[12.5px] leading-relaxed text-mute">歷史紀錄會保留；之後再用同一個名稱入庫，這個地點就會重新出現。</p>
+      <p v-if="zeroCount" class="pl-1 text-[12.5px] leading-relaxed text-mute">
+        這個地點另有 {{ fmtInt(zeroCount) }} 個數量為 0 的品項：別的地點沒有列出的，會改列在「{{ locLabel(dest) }}」，不會從清單上消失。
+      </p>
       <p v-if="project.readOnly" class="pl-1 text-[13px] font-semibold text-signal" role="alert">資料檔異常，目前為唯讀模式，無法移除存放地點</p>
     </div>
 

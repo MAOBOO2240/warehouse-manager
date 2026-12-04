@@ -7,7 +7,8 @@ const norm = (s) => String(s ?? '').trim().toLowerCase()
 
 /**
  * 品項清單。品項不需預先建檔：入庫時輸入新名稱即自動建立。
- * first_qty 為該品項第一次入庫的數量，之後出入庫選擇此品項時自動帶入。
+ * first_qty 是品項的「預設數量」：第一次入庫時記下那次的數量，之後出入庫選擇此品項時自動帶入；
+ * 可以用 setDefaultQty 更改。
  */
 export const useProductStore = defineStore('products', () => {
   const items = ref([])
@@ -62,5 +63,17 @@ export const useProductStore = defineStore('products', () => {
     return p
   }
 
-  return { items, sorted, byId, get, findByName, search, create }
+  /** 更改品項的預設數量（選到這個品項時自動帶入的數量）並存檔 */
+  async function setDefaultQty(id, qty) {
+    const n = Number(qty)
+    if (!Number.isInteger(n) || n <= 0 || n > 1_000_000_000) throw new ApiError('INVALID_INPUT', '預設數量必須是大於 0 的整數')
+    if (!byId.value.has(id)) throw new ApiError('NOT_FOUND', '找不到這個品項，可能已被刪除')
+    const project = useProjectStore()
+    project.assertWritable()
+    const list = items.value.map((p) => (p.id === id ? { ...p, first_qty: n } : p))
+    await api.writeDataAtomic(project.current, 'products', list)
+    items.value = list
+  }
+
+  return { items, sorted, byId, get, findByName, search, create, setDefaultQty }
 })

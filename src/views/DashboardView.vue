@@ -87,7 +87,8 @@ const kpi = computed(() => {
   let units = 0
   for (const r of stock.inventory) units += r.quantity
   const inStock = products.items.filter((p) => stock.total(p.id) > 0).length
-  const namedLocs = stock.locationStats.filter((s) => s.loc).length
+  // 只算有庫存的地點（出貨到 0、還留在清單上的列不算）
+  const namedLocs = stock.locationStats.filter((s) => s.loc && s.qty > 0).length
   const unassigned = stock.locationStats.find((s) => !s.loc)?.qty ?? 0
   const now = days.value[days.value.length - 1]
   const yesterday = days.value[days.value.length - 2]
@@ -105,9 +106,10 @@ const kpi = computed(() => {
 
 /** 各存放地點的庫存，件數多的排前面（件數相同時依名稱，「未指定」排最後） */
 const locRows = computed(() =>
-  [...stock.locationStats]
+  stock.locationStats
+    .filter((s) => s.qty > 0)
     .sort((a, b) => b.qty - a.qty || locCompare(a.loc, b.loc))
-    .map((s) => ({ key: `loc:${s.loc}`, loc: s.loc, label: locLabel(s.loc), value: s.qty, sub: `${fmtInt(s.items)} 項`, italic: !s.loc })),
+    .map((s) => ({ key: `loc:${s.loc}`, loc: s.loc, label: locLabel(s.loc), value: s.qty, sub: `${fmtInt(s.stocked)} 項`, italic: !s.loc })),
 )
 const locCountText = computed(() => {
   const named = locRows.value.filter((r) => r.loc).length

@@ -46,20 +46,24 @@ export const useStockStore = defineStore('stock', () => {
   /** 這個專案有沒有用存放地點（都沒填過的專案，入出庫畫面就不顯示「未指定」這些字） */
   const usesLocations = computed(() => knownLocations.value.length > 0)
 
-  /** 目前有庫存的存放地點：[{ loc, items（品項數）, qty（件數） }]，依名稱排序、「未指定」排最後 */
+  /**
+   * 庫存清單上的存放地點：[{ loc, items（幾列）, stocked（其中有庫存的幾列）, qty（件數） }]，依名稱排序、「未指定」排最後。
+   * 出貨、損壞到 0 的品項還留在清單上（數量 0 的列），所以只剩這種列的地點也在這裡，qty 是 0。
+   */
   const locationStats = computed(() => {
     const m = new Map()
     for (const r of inventory.value) {
-      if (r.quantity <= 0) continue
+      if (r.quantity < 0) continue
       let s = m.get(r.location_id)
-      if (!s) m.set(r.location_id, (s = { loc: r.location_id, items: 0, qty: 0 }))
+      if (!s) m.set(r.location_id, (s = { loc: r.location_id, items: 0, stocked: 0, qty: 0 }))
       s.items += 1
+      if (r.quantity > 0) s.stocked += 1
       s.qty += r.quantity
     }
     return [...m.values()].sort((a, b) => locCompare(a.loc, b.loc))
   })
 
-  /** 用過、但目前沒有任何庫存的存放地點（還會出現在建議清單裡，可以移除） */
+  /** 用過、但庫存清單上已經沒有任何一列的存放地點（還會出現在建議清單裡，可以移除） */
   const emptyLocations = computed(() => {
     const live = new Set(locationStats.value.map((s) => s.loc))
     return knownLocations.value.filter((l) => !live.has(l))
@@ -94,6 +98,14 @@ export const useStockStore = defineStore('stock', () => {
   }
 
   /**
+   * 把數量為 0 的列從庫存清單移除（出貨、損壞到 0 的品項會留在清單上）。
+   * loc 不給＝這個品項所有數量為 0 的列。不會動到歷史紀錄；之後再入庫就會重新出現。
+   */
+  function removeEmpty(pid, loc) {
+    return apply({ kind: 'REMOVE_EMPTY', product_id: pid, ...(loc === undefined || loc === null ? {} : { location_id: loc }) })
+  }
+
+  /**
    * 移除存放地點：這個地點的庫存全部移到 to（空白＝未指定），註記與排列順序跟著搬；
    * 之後這個地點不再出現在清單與建議裡（再用同一個名稱入庫就會重新出現）。
    */
@@ -103,6 +115,6 @@ export const useStockStore = defineStore('stock', () => {
 
   return {
     inventory, logs, qty, total, totalByProduct, knownLocations, usesLocations, locationStats, emptyLocations,
-    rowsOfProduct, apply, removeLocation,
+    rowsOfProduct, apply, removeLocation, removeEmpty,
   }
 })

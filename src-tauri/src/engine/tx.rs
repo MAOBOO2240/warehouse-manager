@@ -1,4 +1,4 @@
-//! 庫存異動交易：入庫、出庫、調撥、盤點平倉、報廢、物品損壞、移除存放地點。
+//! 庫存異動交易：入庫、出庫、調撥、盤點平倉、報廢、物品損壞、移除存放地點、把數量為 0 的列從清單移除。
 //!
 //! 一筆交易的提交流程（run_transaction）：
 //!   1. 讀取商品、庫位、庫存、日誌，於記憶體中計算新庫存與新日誌
@@ -113,6 +113,13 @@ pub enum TxRequest {
         #[serde(default)]
         note: Option<String>,
     },
+    /// 把數量為 0 的列從庫存清單移除（出貨、損壞到 0 的品項會留在清單上，用不到時由使用者自己移除）。
+    /// location_id 省略＝這個品項所有數量為 0 的列；還有庫存的列不能移除。不寫任何日誌。
+    RemoveEmpty {
+        product_id: String,
+        #[serde(default)]
+        location_id: Option<String>,
+    },
 }
 
 #[derive(Serialize, Debug)]
@@ -204,16 +211,18 @@ fn qty_at(inv: &[InvRow], p: &str, l: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// 設定某商品在某庫位的數量；歸零的列會移除，保持 inventory.json 精簡。
-fn set_qty(inv: &mut Vec<InvRow>, p: &str, l: &str, q: i64, now: &str) {
+/// 設定某商品在某庫位的數量。
+/// keep_zero＝歸零時那一列留著（數量 0）：出貨、損壞到 0 的品項繼續留在庫存清單原本的位置；
+/// 否則歸零的列直接移除（改變地點、移除存放地點：東西是搬走了，不是用完了）。
+fn set_qty(inv: &mut Vec<InvRow>, p: &str, l: &str, q: i64, now: &str, keep_zero: bool) {
     if let Some(i) = inv.iter().position(|r| r.product_id == p && r.location_id == l) {
-        if q == 0 {
+        if q == 0 && !keep_zero {
             inv.remove(i);
         } else {
             inv[i].quantity = q;
             inv[i].last_updated = now.to_string();
         }
-    } else if q != 0 {
+    } else if q != 0 || keep_zero {
         inv.push(InvRow {
             product_id: p.to_string(),
             location_id: l.to_string(),
@@ -314,7 +323,7 @@ pub fn compute(
                 .checked_add(*quantity)
                 .filter(|v| *v <= MAX_QTY)
                 .ok_or_else(|| AppError::invalid("入庫後數量過大"))?;
-            set_qty(inventory, product_id, location_id, after, now);
+            set_qty(inventory, product_id, location_id, after, now, false);
             let reason = Some(text(reason))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "進貨入庫".into());
@@ -427,8 +436,8 @@ pub fn compute(
                 .checked_add(*quantity)
                 .filter(|v| *v <= MAX_QTY)
                 .ok_or_else(|| AppError::invalid("移過去之後數量過大"))?;
-            set_qty(inventory, product_id, from_location_id, from_after, now);
-            set_qty(inventory, product_id, to_location_id, to_after, now);
+            set_qty(inventory, product_id, from_location_id, from_after, now, false);
+            set_qty(inventory, product_id, to_location_id, to_after, now, false);
             let note = text(note);
             logs.push(
                 "TRANSFER",
@@ -477,7 +486,7 @@ pub fn compute(
                 if diff == 0 {
                     continue;
                 }
-                set_qty(inventory, &it.product_id, location_id, it.actual, now);
+                set_qty(inventory, &it.product_id, location_id, it.actual, now, false);
                 let action = if diff > 0 { "ADJUST_PROFIT" } else { "ADJUST_LOSS" };
                 logs.push(
                     action,
@@ -524,8 +533,8 @@ pub fn compute(
                     .checked_add(*qty)
                     .filter(|v| *v <= MAX_QTY)
                     .ok_or_else(|| AppError::invalid(format!("「{name}」移過去之後數量過大")))?;
-                set_qty(inventory, pid, location_id, 0, now);
-                set_qty(inventory, pid, to_location_id, to_after, now);
+                set_qty(inventory, pid, location_id, 0, now, false);
+                set_qty(inventory, pid, to_location_id, to_after, now, false);
                 logs.push(
                     "TRANSFER",
                     pid,
@@ -547,9 +556,38 @@ pub fn compute(
                     note.clone(),
                 );
             }
-            // 舊資料可能留有數量為 0 的列，一併清掉；沒有庫存的地點不寫任何日誌。
+            // 這個地點數量為 0 的列（出貨、損壞到 0 之後留在清單上的品項）：不寫任何日誌。
+            // 那個品項在別的地點還有列時直接拿掉；只剩這一列時跟著搬到新地點，品項不會從清單上消失。
             // 數量是負的列（資料異常）不在這裡默默刪掉，留給下面「不允許負數」那一關中止交易
+            let empties: Vec<String> = inventory
+                .iter()
+                .filter(|r| r.location_id == *location_id && r.quantity == 0)
+                .map(|r| r.product_id.clone())
+                .collect();
             inventory.retain(|r| r.location_id != *location_id || r.quantity < 0);
+            for pid in &empties {
+                if !inventory.iter().any(|r| r.product_id == *pid) {
+                    set_qty(inventory, pid, to_location_id, 0, now, true);
+                }
+            }
+        }
+        TxRequest::RemoveEmpty {
+            product_id,
+            location_id,
+        } => {
+            let hit = |r: &InvRow| {
+                r.product_id == *product_id && location_id.as_ref().map_or(true, |l| r.location_id == *l)
+            };
+            if inventory.iter().any(|r| hit(r) && r.quantity > 0) {
+                // 指定了地點＝那一列還有庫存；沒指定＝這個品項還有庫存
+                return Err(AppError::in_use("還有庫存，不能從清單移除；請先出貨或登記損壞"));
+            }
+            let before = inventory.len();
+            // 數量是負的列（資料異常）不在這裡默默刪掉
+            inventory.retain(|r| !(hit(r) && r.quantity == 0));
+            if inventory.len() == before {
+                return Err(AppError::not_found("清單上找不到這一列，可能已經移除"));
+            }
         }
     }
 
@@ -598,7 +636,8 @@ fn deduct(
         )));
     }
     let after = before - quantity;
-    set_qty(inventory, product_id, location_id, after, now);
+    // 扣到 0 的列留著：這個品項繼續留在庫存清單原本的位置（要拿掉由使用者自己移除）
+    set_qty(inventory, product_id, location_id, after, now, true);
     logs.push(action, product_id, &name, location_id, -quantity, after, reason, note);
     Ok(())
 }
@@ -1232,6 +1271,114 @@ mod tests {
             note: None,
         }
     }
+    fn outbound_at(pid: &str, loc: &str, q: i64) -> TxRequest {
+        TxRequest::Outbound {
+            product_id: pid.into(),
+            location_id: loc.into(),
+            quantity: q,
+            reason: None,
+            note: None,
+        }
+    }
+    fn remove_empty(pid: &str, loc: Option<&str>) -> TxRequest {
+        TxRequest::RemoveEmpty {
+            product_id: pid.into(),
+            location_id: loc.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn shipped_to_zero_stays_on_the_list_until_removed() {
+        let mut inv = vec![];
+        run(inbound_at("PROD-001", "", 5), &mut inv, &[]).unwrap();
+        run(inbound_at("PROD-002", "", 3), &mut inv, &[]).unwrap();
+        // 出貨到 0：那一列留在原本的位置，數量是 0
+        let logs = run(outbound_at("PROD-001", "", 5), &mut inv, &[]).unwrap();
+        assert_eq!(logs[0].balance_after, 0);
+        assert_eq!(inv.len(), 2);
+        assert_eq!((inv[0].product_id.as_str(), inv[0].quantity), ("PROD-001", 0));
+        assert_eq!(inv[0].last_updated, "2026-10-13T06:30:00Z");
+        // 沒有庫存了：再出貨一樣會被擋下
+        assert_eq!(run(outbound_at("PROD-001", "", 1), &mut inv, &[]).unwrap_err().code, "INSUFFICIENT_STOCK");
+        // 損壞到 0 也留著
+        let dmg = TxRequest::Damage {
+            product_id: "PROD-002".into(),
+            location_id: String::new(),
+            quantity: 3,
+            reason: "道具受損".into(),
+            note: String::new(),
+        };
+        run(dmg, &mut inv, &[]).unwrap();
+        assert_eq!(inv.len(), 2);
+        assert_eq!(inv.iter().map(|r| r.quantity).sum::<i64>(), 0);
+        // 再入庫：同一列加回去，不會多出一列
+        run(inbound_at("PROD-001", "", 2), &mut inv, &[]).unwrap();
+        assert_eq!(inv.len(), 2);
+        assert_eq!(qty_at(&inv, "PROD-001", ""), 2);
+
+        // 從清單移除：只有數量為 0 的列可以移除，不寫任何日誌
+        assert_eq!(run(remove_empty("PROD-001", Some("")), &mut inv.clone(), &[]).unwrap_err().code, "IN_USE");
+        let logs = run(remove_empty("PROD-002", Some("")), &mut inv, &[]).unwrap();
+        assert!(logs.is_empty());
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0].product_id, "PROD-001");
+        // 已經不在清單上
+        assert_eq!(run(remove_empty("PROD-002", Some("")), &mut inv, &[]).unwrap_err().code, "NOT_FOUND");
+
+        // 沒指定地點＝這個品項所有數量為 0 的列；品項還有庫存就不行
+        let mut multi = vec![];
+        run(inbound_at("PROD-001", "A 櫃", 1), &mut multi, &[]).unwrap();
+        run(inbound_at("PROD-001", "B 櫃", 1), &mut multi, &[]).unwrap();
+        run(inbound_at("PROD-002", "A 櫃", 1), &mut multi, &[]).unwrap();
+        run(outbound_at("PROD-001", "A 櫃", 1), &mut multi, &[]).unwrap();
+        assert_eq!(run(remove_empty("PROD-001", None), &mut multi.clone(), &[]).unwrap_err().code, "IN_USE");
+        // 指定地點：只拿掉那個地點 0 的那一列
+        run(remove_empty("PROD-001", Some("A 櫃")), &mut multi.clone(), &[]).unwrap();
+        run(outbound_at("PROD-001", "B 櫃", 1), &mut multi, &[]).unwrap();
+        run(remove_empty("PROD-001", None), &mut multi, &[]).unwrap();
+        assert_eq!(multi.len(), 1);
+        assert_eq!(multi[0].product_id, "PROD-002");
+
+        // 改變地點把東西全部搬走：原地點那一列不留（東西是搬走了，不是用完了）
+        let mut moved = vec![];
+        run(inbound_at("PROD-001", "A 櫃", 4), &mut moved, &[]).unwrap();
+        let tx = TxRequest::Transfer {
+            product_id: "PROD-001".into(),
+            from_location_id: "A 櫃".into(),
+            to_location_id: "B 櫃".into(),
+            quantity: 4,
+            note: None,
+        };
+        run(tx, &mut moved, &[]).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].location_id, "B 櫃");
+    }
+
+    #[test]
+    fn remove_empty_payload_and_transaction() {
+        let tx: TxRequest = serde_json::from_value(json!({ "kind": "REMOVE_EMPTY", "product_id": "PROD-001" })).unwrap();
+        assert!(matches!(tx, TxRequest::RemoveEmpty { ref product_id, location_id: None } if product_id == "PROD-001"));
+        let tx: TxRequest =
+            serde_json::from_value(json!({ "kind": "REMOVE_EMPTY", "product_id": "PROD-001", "location_id": "" })).unwrap();
+        assert!(matches!(tx, TxRequest::RemoveEmpty { location_id: Some(ref l), .. } if l.is_empty()));
+
+        // 寫到檔案：出貨到 0 之後 inventory.json 留著那一列；移除之後才不見，歷史紀錄不變
+        let root = crate::engine::storage::tests_support::temp_root("rmempty");
+        create_project(&root, "p").unwrap();
+        let dir = project_dir(&root, "p").unwrap();
+        let (p, _) = master();
+        write_json_atomic(&dir, "products", &Value::Array(p), true).unwrap();
+        run_transaction(&dir, &inbound_at("PROD-001", "", 6)).unwrap();
+        let out = run_transaction(&dir, &outbound_at("PROD-001", "", 6)).unwrap();
+        assert_eq!(out.inventory.len(), 1);
+        assert_eq!(read_inventory(&dir).unwrap()[0].quantity, 0);
+        let out = run_transaction(&dir, &remove_empty("PROD-001", Some(""))).unwrap();
+        assert!(out.inventory.is_empty() && out.new_logs.is_empty());
+        assert!(read_inventory(&dir).unwrap().is_empty());
+        assert_eq!(read_array(&dir, "logs").unwrap().len(), 2);
+        assert!(!file_path(&dir, PENDING_FILE).exists());
+    }
+
     fn remove_loc(from: &str, to: &str) -> TxRequest {
         TxRequest::RemoveLocation {
             location_id: from.into(),
@@ -1290,7 +1437,8 @@ mod tests {
         let logs = run(remove_loc("舊倉庫", ""), &mut inv, &[]).unwrap();
         assert!(logs.is_empty());
         assert_eq!(inv, before);
-        // 品項已不在清單裡的舊資料也移得走（名稱以編號代替），數量為 0 的殘留列一併清掉
+        // 品項已不在清單裡的舊資料也移得走（名稱以編號代替）；
+        // 數量為 0 的列：那個品項沒有別的列了，跟著搬到新地點（不寫日誌），品項不會從清單上消失
         let mut old = vec![
             InvRow {
                 product_id: "PROD-999".into(),
@@ -1308,8 +1456,20 @@ mod tests {
         let logs = run(remove_loc("A 櫃", ""), &mut old, &[]).unwrap();
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[0].product_name, "PROD-999");
-        assert_eq!(old.len(), 1);
+        assert_eq!(old.len(), 2);
         assert_eq!(qty_at(&old, "PROD-999", ""), 4);
+        assert!(old.iter().any(|r| r.product_id == "PROD-001" && r.location_id.is_empty() && r.quantity == 0));
+        assert!(old.iter().all(|r| r.location_id != "A 櫃"));
+        // 那個品項在別的地點還有列：被移除地點的 0 那一列直接拿掉，不會多出一列
+        let mut spread = vec![];
+        run(inbound_at("PROD-001", "A 櫃", 2), &mut spread, &[]).unwrap();
+        run(inbound_at("PROD-001", "B 櫃", 5), &mut spread, &[]).unwrap();
+        run(outbound_at("PROD-001", "A 櫃", 2), &mut spread, &[]).unwrap();
+        assert_eq!(spread.len(), 2);
+        let logs = run(remove_loc("A 櫃", ""), &mut spread, &[]).unwrap();
+        assert!(logs.is_empty());
+        assert_eq!(spread.len(), 1);
+        assert_eq!(qty_at(&spread, "PROD-001", "B 櫃"), 5);
         // 數量是負的列（被人手動改壞的資料）：不會被默默清掉，整筆交易中止
         let mut broken = vec![InvRow {
             product_id: "PROD-001".into(),

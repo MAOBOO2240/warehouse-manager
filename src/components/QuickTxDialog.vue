@@ -4,6 +4,7 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import ModalDialog from './ModalDialog.vue'
 import ComboField from './ComboField.vue'
 import QtyHint from './QtyHint.vue'
+import DefaultQty from './DefaultQty.vue'
 import { useProductStore } from '../stores/products'
 import { useStockStore } from '../stores/stock'
 import { useUiStore } from '../stores/ui'
@@ -78,11 +79,11 @@ watch(from, (v) => {
 })
 
 // 預設數量：
-//   新入庫＝第一次入庫的數量；出庫、損壞也是，但不超過這個地點現有的數量（不會一打開就是庫存不足）
+//   新入庫＝品項的預設數量（第一次入庫時記下，可以更改）；出庫、損壞也是，但不超過這個地點現有的數量（不會一打開就是庫存不足）
 //   改變地點＝來源地點的全部數量（整批搬最常見，只搬一部分再自己改）
-const firstQty = product.value?.first_qty > 0 ? product.value.first_qty : 0
 const autoQty = () => {
   if (isMove.value) return available.value > 0 ? String(available.value) : ''
+  const firstQty = product.value?.first_qty > 0 ? product.value.first_qty : 0
   if (!firstQty) return ''
   if (adding.value) return String(firstQty)
   if (from.value === null) return ''
@@ -125,9 +126,12 @@ const canSubmit = computed(() => {
 // 數量是自動帶入的時候，在欄位下面說明帶的是什麼
 const qtyNote = computed(() => {
   if (qtyTouched.value || !qtyText.value) return ''
-  if (isMove.value) return '已帶入這個地點的全部數量，只移一部分可直接修改'
-  return adding.value ? '已帶入第一次入庫的數量' : ''
+  return isMove.value ? '已帶入這個地點的全部數量，只移一部分可直接修改' : ''
 })
+// 新入庫時改了品項的預設數量：還沒自己動過數量欄的話，跟著帶入新的數字
+function onDefaultChanged(n) {
+  if (!qtyTouched.value) qtyText.value = String(n)
+}
 // 改變地點：可以送出時，先算好兩邊移動前後各是多少
 const moved = computed(() => {
   if (!isMove.value || from.value === null || !targetChosen.value || !qty.value || insufficient.value || problem.value) return null
@@ -365,7 +369,12 @@ onMounted(focusNext)
           <input id="qt-note" v-model="note" class="field h-12" placeholder="可不填" />
         </div>
       </div>
-      <QtyHint :text="qtyText" class="-mt-2 pl-1">
+      <!-- 新入庫：這個品項自動帶入的數量，可以在這裡更改 -->
+      <div v-if="adding" class="-mt-2 space-y-1.5 pl-1">
+        <QtyHint :text="qtyText" />
+        <DefaultQty :product-id="pid" @changed="onDefaultChanged" />
+      </div>
+      <QtyHint v-else :text="qtyText" class="-mt-2 pl-1">
         <template v-if="qtyNote" #default>
           <p class="text-[12.5px] text-mute">{{ qtyNote }}</p>
         </template>

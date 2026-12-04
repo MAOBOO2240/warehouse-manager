@@ -38,8 +38,8 @@ const lastCheck = computed(() => {
   return { failed: false, text: s.canUpdate ? `${time} 檢查：已經是最新版本` : `${time} 檢查：自己編譯的版本無法比對新舊` }
 })
 
-/* ---- 庫存清單底下列出目前的存放地點（有庫存的），點選後只顯示該地點 ---- */
-// stock.locationStats：[{ loc, items（品項數）, qty（件數） }]，已依名稱排好、「未指定」在最後
+/* ---- 庫存清單底下列出清單上的存放地點，點選後只顯示該地點 ---- */
+// stock.locationStats：[{ loc, items（幾列，含出貨到 0 還留著的）, qty（件數） }]，已依名稱排好、「未指定」在最後
 const locations = computed(() => stock.locationStats)
 const allCount = computed(() => locations.value.reduce((t, l) => t + l.items, 0))
 // 只有「未指定」一個地點時（沒有用到存放地點）不列出子選單
@@ -59,7 +59,7 @@ function clickInventory() {
 }
 const subActive = (loc) => ui.page === 'inventory' && ui.invLoc === loc
 
-// 換專案時回到「全部地點」；選取的地點已沒有庫存時也回到全部
+// 換專案時回到「全部地點」；選取的地點已不在清單上時也回到全部
 watch(
   () => project.current,
   () => (ui.invLoc = null),
