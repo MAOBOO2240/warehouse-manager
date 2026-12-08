@@ -1,6 +1,7 @@
 <script setup>
 // 出貨列表：只列「出貨」的紀錄，依日期分組（最新的在前），每天與全部各有合計。
-// 資料就是歷史紀錄裡類型為出貨的那些，這一頁只是查看，不會異動庫存。
+// 資料就是歷史紀錄裡類型為出貨的那些。出錯的那一筆可以按最右邊的「反悔」（或剛出完貨按 Ctrl+Z）：
+// 數量加回庫存，那一筆從這裡消失（歷史紀錄保留原本那一筆，並多記一筆「反悔」）。
 import { computed, ref } from 'vue'
 import PageHeader from '../components/PageHeader.vue'
 import DateField from '../components/DateField.vue'
@@ -17,8 +18,10 @@ const project = useProjectStore()
 
 const DISPLAY_LIMIT = 500
 
-/** 所有出貨紀錄（舊的在前） */
-const shipped = computed(() => stock.logs.filter((l) => l.action_type === 'OUTBOUND'))
+/** 所有出貨紀錄（舊的在前）；反悔過的不算出貨，不列 */
+const shipped = computed(() => stock.liveLogs.filter((l) => l.action_type === 'OUTBOUND'))
+/** 反悔過的出貨有幾筆（只在歷史紀錄看得到） */
+const undoneCount = computed(() => stock.logs.reduce((n, l) => n + (l.action_type === 'OUTBOUND' && stock.undoneIds.has(l.id) ? 1 : 0), 0))
 // 從來沒有從指定的存放地點出過貨時，品項底下不顯示地點（全部都是「未指定」）
 const hasLoc = computed(() => shipped.value.some((l) => l.location_id))
 /** 出貨的件數（紀錄裡的異動數量是負的） */
@@ -126,7 +129,7 @@ async function exportCsv() {
 </script>
 
 <template>
-  <PageHeader title="出貨列表" hint="只列出已經出貨的紀錄，依日期分組；入庫、損壞、移動地點請看「歷史紀錄」">
+  <PageHeader title="出貨列表" hint="已出貨的紀錄，依日期分組；出錯的可按右邊的「反悔」加回庫存，剛做完時也可按 Ctrl+Z 返回">
     <button type="button" class="btn-primary" :disabled="!filtered.length" @click="exportCsv">匯出 CSV</button>
   </PageHeader>
 
@@ -176,13 +179,14 @@ async function exportCsv() {
     <!-- 高度：預設視窗下整頁剛好放得下（只有表格自己捲動）；視窗很矮時至少留 20rem，改成整頁一起捲 -->
     <div ref="scroller" class="max-h-[max(20rem,calc(100vh-27.75rem))] overflow-x-hidden overflow-y-auto">
       <table class="table-base table-fixed">
-        <!-- 時間、出貨數量、剩餘固定寬度；品項與備註分剩下的寬度，視窗再窄也不用左右捲動 -->
+        <!-- 時間、出貨數量、剩餘、操作固定寬度；品項與備註分剩下的寬度，視窗再窄也不用左右捲動 -->
         <colgroup>
-          <col class="w-[84px]" />
+          <col class="w-[76px]" />
           <col />
+          <col class="w-[96px]" />
           <col class="w-[104px]" />
-          <col class="w-[112px]" />
-          <col class="w-[30%]" />
+          <col class="w-[22%]" />
+          <col class="w-[92px]" />
         </colgroup>
         <thead>
           <tr>
@@ -191,13 +195,14 @@ async function exportCsv() {
             <th class="px-2 text-right">出貨數量</th>
             <th class="px-2 text-right">出貨後剩餘</th>
             <th class="pl-4">備註</th>
+            <th class="pr-4 pl-2 text-center">操作</th>
           </tr>
         </thead>
         <template v-for="g in groups" :key="g.key">
           <!-- 每一天開頭的日期色帶（自己一個 tbody，底下的列才會從第一列開始算斑馬底色） -->
           <tbody>
             <tr class="day-row">
-              <td colspan="5" class="py-2 text-[13px] leading-normal font-semibold text-ink-2">
+              <td colspan="6" class="py-2 text-[13px] leading-normal font-semibold text-ink-2">
                 <div class="flex items-baseline gap-2">
                   <span v-if="g.tag" class="font-bold text-ink">{{ g.tag }}</span>
                   <span class="num">{{ g.label }}</span>
@@ -235,12 +240,26 @@ async function exportCsv() {
                   @click="toggle(l.id)"
                 >{{ opened.has(l.id) ? '收合' : '展開全文' }}</button>
               </td>
+              <!-- 反悔這筆出貨：先跳出確認視窗，確認後數量加回庫存、這一列消失 -->
+              <td class="py-2.5 pr-4 pl-2 text-center">
+                <button
+                  type="button"
+                  class="act gap-1"
+                  style="--tone: var(--color-slate)"
+                  title="反悔這筆出貨：把數量加回庫存（會先確認）"
+                  :disabled="project.readOnly"
+                  @click="ui.askUndo(l.id)"
+                >
+                  <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 5 4 9.5 8.5 14M4 9.5h10.5a5.5 5.5 0 0 1 0 11H10" /></svg>
+                  反悔
+                </button>
+              </td>
             </tr>
           </tbody>
         </template>
         <tbody v-if="!filtered.length">
           <tr>
-            <td colspan="5" class="py-10 text-center text-mute">
+            <td colspan="6" class="py-10 text-center text-mute">
               <template v-if="shipped.length">沒有符合條件的出貨紀錄</template>
               <template v-else>
                 還沒有任何出貨紀錄；到「出庫/損壞」出貨之後，會自動列在這裡
@@ -252,6 +271,7 @@ async function exportCsv() {
       </table>
     </div>
     <div class="px-6 py-3.5 text-right text-[13px] text-mute" style="box-shadow: inset 0 1px 0 var(--color-line)">
+      <span v-if="undoneCount" class="float-left">另有 <span class="num">{{ fmtInt(undoneCount) }}</span> 筆出貨已反悔，不列在這裡（「歷史紀錄」看得到）</span>
       符合條件 <span class="num">{{ fmtInt(filtered.length) }}</span> 筆
       <span v-if="filtered.length > DISPLAY_LIMIT" class="text-mute">（畫面顯示最新 {{ DISPLAY_LIMIT }} 筆，上方合計與匯出 CSV 包含全部）</span>
     </div>

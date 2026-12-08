@@ -59,6 +59,8 @@ export const useUiStore = defineStore('ui', () => {
   const invLoc = ref(null)
   // 左側選單「庫存清單」底下的地點列表是否展開
   const invListOpen = ref(true)
+  // 反悔（返回）的確認視窗：{ id（要反悔的紀錄流水號）, via（'button' 出貨列表的按鈕／'key' Ctrl+Z） }；沒開是 null
+  const undoAsk = ref(null)
   const toasts = ref([])
   const settings = ref(loadSettings())
   let seq = 0
@@ -110,5 +112,10 @@ export const useUiStore = defineStore('ui', () => {
   const ok = (text) => toast(text, 'ok')
   const error = (err) => toast(typeof err === 'string' ? err : err?.message || String(err), 'error', 6000)
 
-  return { page, params, invLoc, invListOpen, toasts, settings, go, toast, ok, error, reloadAfterClear }
+  /** 開啟反悔的確認視窗 */
+  function askUndo(id, via = 'button') {
+    undoAsk.value = { id, via }
+  }
+
+  return { page, params, invLoc, invListOpen, undoAsk, askUndo, toasts, settings, go, toast, ok, error, reloadAfterClear }
 })

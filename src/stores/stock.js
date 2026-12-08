@@ -82,6 +82,49 @@ export const useStockStore = defineStore('stock', () => {
     return inventory.value.filter((r) => r.product_id === pid && r.quantity > 0).sort((a, b) => b.quantity - a.quantity)
   }
 
+  /* ---- 反悔（返回）：原本的紀錄不刪不改，另外追加一筆類型 UNDO 的紀錄，它的 undo_of 指回被反悔的那一筆 ---- */
+  /** 已經被反悔的紀錄（流水號） */
+  const undoneIds = computed(() => {
+    const set = new Set()
+    for (const l of logs.value) if (l.undo_of) set.add(l.undo_of)
+    return set
+  })
+  /** 算數量、筆數用的紀錄：不含被反悔的，也不含反悔本身那幾筆（等於那件事沒發生過） */
+  const liveLogs = computed(() => {
+    const undone = undoneIds.value
+    return undone.size ? logs.value.filter((l) => l.action_type !== 'UNDO' && !undone.has(l.id)) : logs.value
+  })
+
+  /**
+   * 這次開啟程式之後做過的入庫、出貨、損壞、改變地點（最新的在最後），Ctrl+Z 從這裡找上一步。
+   * 只記流水號；換專案後另一個專案的不會被拿來用。
+   */
+  const UNDOABLE = ['INBOUND', 'OUTBOUND', 'DAMAGE', 'TRANSFER']
+  const recent = ref([])
+  /** Ctrl+Z 會返回的那一筆紀錄；沒有就是 null */
+  const lastUndoable = computed(() => {
+    const current = useProjectStore().current
+    const undone = undoneIds.value
+    for (let i = recent.value.length - 1; i >= 0; i--) {
+      const r = recent.value[i]
+      if (r.project !== current || undone.has(r.id)) continue
+      const log = logs.value.find((l) => l.id === r.id)
+      if (log) return log
+    }
+    return null
+  })
+  /** 移動地點一次記一出一入兩筆（相連，移出在前）：給其中一筆，回傳 { out, in }；找不到另一筆時回傳 null */
+  function transferPair(log) {
+    const i = logs.value.indexOf(log)
+    const other = logs.value[log.delta < 0 ? i + 1 : i - 1]
+    if (i < 0 || !other || other.action_type !== 'TRANSFER' || other.product_id !== log.product_id || other.timestamp !== log.timestamp || other.delta !== -log.delta) return null
+    return log.delta < 0 ? { out: log, in: other } : { out: other, in: log }
+  }
+  /** 反悔某一筆紀錄（數量加回去／扣回來，歷史紀錄多一筆「反悔」） */
+  function undo(logId) {
+    return apply({ kind: 'UNDO', log_id: logId })
+  }
+
   /** 送出交易；成功後以後端回傳的資料取代前端狀態 */
   async function apply(tx) {
     const project = useProjectStore()
@@ -89,6 +132,9 @@ export const useStockStore = defineStore('stock', () => {
     const res = await api.applyTransaction(project.current, tx)
     inventory.value = res.inventory
     logs.value = [...logs.value, ...res.new_logs]
+    if (UNDOABLE.includes(tx.kind) && res.new_logs.length) {
+      recent.value = [...recent.value.slice(-49), { project: project.current, id: res.new_logs[0].id }]
+    }
     if (res.products) useProductStore().items = res.products
     // 移除存放地點時，設定、註記與排列順序也跟著更新
     if (res.config) project.config = res.config
@@ -116,5 +162,6 @@ export const useStockStore = defineStore('stock', () => {
   return {
     inventory, logs, qty, total, totalByProduct, knownLocations, usesLocations, locationStats, emptyLocations,
     rowsOfProduct, apply, removeLocation, removeEmpty,
+    undoneIds, liveLogs, lastUndoable, transferPair, undo,
   }
 })

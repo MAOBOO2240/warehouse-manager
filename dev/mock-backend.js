@@ -177,6 +177,54 @@ function applyTx(db, tx, when = new Date()) {
       extra.row_order = rowOrder
       break
     }
+    case 'UNDO': {
+      // 反悔某一筆異動：原本的紀錄不動，數量加回去／扣回來，追加類型 UNDO 的紀錄（undo_of＝被反悔的流水號）
+      const idx = db.logs.findIndex((l) => l.id === tx.log_id)
+      if (idx < 0) fail('NOT_FOUND', '找不到這筆紀錄，無法反悔')
+      const already = (id) => db.logs.some((l) => l.undo_of === id)
+      const target = db.logs[idx]
+      if (target.action_type === 'UNDO') fail('INVALID_INPUT', '這一筆本身就是反悔的紀錄，不能再反悔')
+      if (already(target.id)) fail('INVALID_INPUT', '這筆紀錄已經反悔過了')
+      const { product_id: pid, location_id: loc, delta, action_type: action } = target
+      const name = nameOf(pid)
+      const pushUndo = (original, label, l, d, after) => {
+        push('UNDO', pid, name, l, d, after, `反悔${label}`, `原紀錄 ${original}`)
+        out[out.length - 1].undo_of = original
+      }
+      const addBack = (l, q) => {
+        const after = qtyAt(inv, pid, l) + q
+        if (after > MAX_QTY) fail('INVALID_INPUT', '加回去之後數量過大')
+        return after
+      }
+      if (['OUTBOUND', 'DAMAGE', 'SCRAP'].includes(action) && delta < 0) {
+        const after = addBack(loc, -delta)
+        setQty(inv, pid, loc, after, now, true)
+        pushUndo(target.id, { OUTBOUND: '出貨', DAMAGE: '損壞', SCRAP: '報廢' }[action], loc, -delta, after)
+      } else if (action === 'INBOUND' && delta > 0) {
+        const before = qtyAt(inv, pid, loc)
+        if (before < delta) fail('INSUFFICIENT_STOCK', `「${locName(loc)}」只剩 ${before} 件，這筆入庫的 ${delta} 件已經有一部分不在了，無法反悔`)
+        // 這一列如果是這筆入庫才出現的，扣到 0 就拿掉；否則留著（數量 0）
+        const hadRow = db.logs.slice(0, idx).some((l) => l.product_id === pid && l.location_id === loc)
+        setQty(inv, pid, loc, before - delta, now, hadRow)
+        pushUndo(target.id, '入庫', loc, -delta, before - delta)
+      } else if (action === 'TRANSFER' && delta !== 0) {
+        const other = db.logs[delta < 0 ? idx + 1 : idx - 1]
+        if (!other || other.action_type !== 'TRANSFER' || other.product_id !== pid || other.timestamp !== target.timestamp || other.delta !== -delta)
+          fail('INVALID_INPUT', '找不到這次移動的另一筆紀錄，無法反悔')
+        const [outLog, inLog] = delta < 0 ? [target, other] : [other, target]
+        if (already(outLog.id) || already(inLog.id)) fail('INVALID_INPUT', '這筆紀錄已經反悔過了')
+        if (String(outLog.reason).startsWith('移除存放地點')) fail('INVALID_INPUT', '移除存放地點時的移動不能反悔；要搬回去請用「出庫/損壞」的「改變地點」')
+        const [from, to, q] = [outLog.location_id, inLog.location_id, Math.abs(delta)]
+        const toBefore = qtyAt(inv, pid, to)
+        if (toBefore < q) fail('INSUFFICIENT_STOCK', `「${locName(to)}」只剩 ${toBefore} 件，當初移過去的 ${q} 件已經有一部分不在了，無法反悔`)
+        const fromAfter = addBack(from, q)
+        setQty(inv, pid, to, toBefore - q, now)
+        setQty(inv, pid, from, fromAfter, now)
+        pushUndo(inLog.id, '移動地點', to, -q, toBefore - q)
+        pushUndo(outLog.id, '移動地點', from, q, fromAfter)
+      } else fail('INVALID_INPUT', '這種紀錄不能反悔')
+      break
+    }
     case 'REMOVE_EMPTY': {
       // 把數量為 0 的列從清單移除；location_id 省略＝這個品項所有數量為 0 的列
       const hit = (r) => r.product_id === tx.product_id && (tx.location_id == null || r.location_id === tx.location_id)

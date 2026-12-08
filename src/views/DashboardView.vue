@@ -63,7 +63,8 @@ const days = computed(() => {
   }
   // 紀錄的時間是 UTC：日期比這天還早的一定在 14 天以前，不用逐筆換算成本機日期（紀錄很多時省時間）
   const oldest = new Date(y, m - 1, d - FLOW_DAYS).toISOString().slice(0, 10)
-  for (const l of stock.logs) {
+  // 被反悔的紀錄不算（liveLogs 已經排除）
+  for (const l of stock.liveLogs) {
     const ts = String(l.timestamp)
     if (ts.slice(0, 10) < oldest) continue
     const day = byDate.get(localDate(ts))
@@ -222,10 +223,12 @@ const isNew = computed(() => !stock.logs.length && !stock.inventory.length)
               <div class="truncate text-[14px]">{{ l.product_name }}</div>
               <div class="text-[12px] text-mute">
                 <span class="num">{{ fmtTime(l.timestamp) }}</span><template v-if="l.location_id">・{{ locLabel(l.location_id) }}</template>
-                <span v-if="l.action_type === 'DAMAGE'">・{{ l.reason }}</span>
+                <span v-if="l.action_type === 'DAMAGE' || l.action_type === 'UNDO'">・{{ l.reason }}</span>
+                <span v-if="stock.undoneIds.has(l.id)" class="font-semibold">・已反悔</span>
               </div>
             </div>
-            <div class="num text-[16px]" :class="l.delta < 0 ? 'text-signal' : 'text-go'">{{ fmtDelta(l.delta) }}</div>
+            <!-- 被反悔的那一筆：數字劃掉，表示已經不算 -->
+            <div class="num text-[16px]" :class="stock.undoneIds.has(l.id) ? 'text-mute line-through' : l.delta < 0 ? 'text-signal' : 'text-go'">{{ fmtDelta(l.delta) }}</div>
           </li>
         </ul>
         <button

@@ -69,6 +69,8 @@ const summary = computed(() => {
   const count = { INBOUND: 0, OUTBOUND: 0, DAMAGE: 0 }
   const moves = new Set()
   for (const l of filtered.value) {
+    // 被反悔的紀錄照樣列在下面（標「已反悔」），但不算進合計
+    if (stock.undoneIds.has(l.id)) continue
     if (SUMMED.includes(l.action_type)) {
       qty[l.action_type] += l.delta
       count[l.action_type] += 1
@@ -133,7 +135,7 @@ async function exportCsv() {
 </script>
 
 <template>
-  <PageHeader title="歷史紀錄" hint="所有庫存異動的完整紀錄，不可修改或刪除">
+  <PageHeader title="歷史紀錄" hint="所有庫存異動的完整紀錄，不可修改或刪除；反悔過的紀錄會標「已反悔」並多一筆「反悔」">
     <button type="button" class="btn-primary" :disabled="!filtered.length" @click="exportCsv">匯出 CSV</button>
   </PageHeader>
 
@@ -212,7 +214,10 @@ async function exportCsv() {
                 <div class="num leading-snug">{{ fmtTime(l.timestamp) }}</div>
                 <div class="num mt-0.5 text-[11.5px] leading-snug text-mute">{{ l.id }}</div>
               </td>
-              <td class="px-2 py-2.5"><ActionBadge :type="l.action_type" /></td>
+              <td class="px-2 py-2.5">
+                <ActionBadge :type="l.action_type" />
+                <div v-if="stock.undoneIds.has(l.id)" class="mt-1 pl-1 text-[12px] leading-snug font-semibold text-mute" title="這一筆已經反悔，數量已還原，不算進合計">已反悔</div>
+              </td>
               <td class="px-2 py-2.5">
                 <div class="text-[14.5px] leading-snug font-semibold break-words" :class="clampOf(l.id)" :data-clamp="l.id" :title="l.product_name">{{ l.product_name }}</div>
                 <div v-if="hasLoc" class="mt-1 flex items-start gap-1 text-[12.5px] leading-snug text-mute">
@@ -223,7 +228,7 @@ async function exportCsv() {
                   <span class="min-w-0 break-words" :class="l.location_id ? '' : 'italic'">{{ locLabel(l.location_id) }}</span>
                 </div>
               </td>
-              <td class="num px-2 py-2.5 text-right text-[15px] whitespace-nowrap" :class="l.delta < 0 ? 'text-signal' : 'text-go'">{{ fmtDelta(l.delta) }}</td>
+              <td class="num px-2 py-2.5 text-right text-[15px] whitespace-nowrap" :class="stock.undoneIds.has(l.id) ? 'text-mute line-through' : l.delta < 0 ? 'text-signal' : 'text-go'">{{ fmtDelta(l.delta) }}</td>
               <td class="num px-2 py-2.5 text-right whitespace-nowrap">{{ fmtInt(l.balance_after) }}</td>
               <td class="py-2.5 pl-3">
                 <div v-if="l.reason" class="text-[13.5px] leading-snug break-words" :class="clampOf(l.id)" :data-clamp="l.id" :title="l.reason">{{ l.reason }}</div>

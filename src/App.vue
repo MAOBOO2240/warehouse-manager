@@ -1,10 +1,11 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppSidebar from './components/AppSidebar.vue'
 import TopBar from './components/TopBar.vue'
 import ToastHost from './components/ToastHost.vue'
 import IssuesDialog from './components/IssuesDialog.vue'
 import UpdateDialog from './components/UpdateDialog.vue'
+import UndoDialog from './components/UndoDialog.vue'
 import DashboardView from './views/DashboardView.vue'
 import InboundView from './views/InboundView.vue'
 import OutboundView from './views/OutboundView.vue'
@@ -12,10 +13,12 @@ import InventoryView from './views/InventoryView.vue'
 import ShipmentsView from './views/ShipmentsView.vue'
 import LogsView from './views/LogsView.vue'
 import { useProjectStore } from './stores/project'
+import { useStockStore } from './stores/stock'
 import { useUiStore } from './stores/ui'
 import { useUpdateStore } from './stores/update'
 
 const project = useProjectStore()
+const stock = useStockStore()
 const ui = useUiStore()
 const update = useUpdateStore()
 
@@ -42,6 +45,30 @@ watch(
     }
   },
 )
+
+/* ---- Ctrl+Z：返回上一步（這次開啟程式之後做的入庫、出貨、損壞、改變地點），先跳出確認視窗 ---- */
+const NOT_TEXT = ['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'file', 'color']
+function onUndoKey(e) {
+  if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || e.isComposing || String(e.key).toLowerCase() !== 'z') return
+  if (!project.ready || project.fatal) return
+  // 有彈窗開著（包括反悔的確認視窗）：不處理，欄位裡的 Ctrl+Z 照常是復原打字
+  if (document.querySelector('.modal-panel')) return
+  // 游標在有字的輸入欄位裡：Ctrl+Z 是復原剛剛打的字，不搶；欄位是空的（例如剛出完貨）才當成返回上一步
+  const el = document.activeElement
+  const typing =
+    el &&
+    (el.isContentEditable ||
+      ((el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !NOT_TEXT.includes(el.type))) && !el.readOnly && el.value !== ''))
+  if (typing) return
+  e.preventDefault()
+  if (e.repeat) return
+  if (project.readOnly) return ui.error('資料檔異常，目前為唯讀模式，無法返回上一步')
+  const last = stock.lastUndoable
+  if (!last) return ui.toast('沒有可以返回的操作（Ctrl+Z 只能返回這次開啟程式之後做的入庫、出貨、損壞與改變地點）', 'ok', 4200)
+  ui.askUndo(last.id, 'key')
+}
+onMounted(() => window.addEventListener('keydown', onUndoKey))
+onBeforeUnmount(() => window.removeEventListener('keydown', onUndoKey))
 
 onMounted(async () => {
   await project.init()
@@ -74,5 +101,6 @@ onMounted(async () => {
 
   <IssuesDialog v-if="showIssues && project.issues.length" @close="showIssues = false" />
   <UpdateDialog v-if="update.show && !(showIssues && project.issues.length)" />
+  <UndoDialog v-if="ui.undoAsk" />
   <ToastHost />
 </template>

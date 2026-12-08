@@ -8,6 +8,8 @@ export const ACTIONS = {
   ADJUST_LOSS: { label: '盤虧', tone: 'signal' },
   SCRAP: { label: '報廢', tone: 'signal' },
   DAMAGE: { label: '損壞', tone: 'signal' },
+  // 反悔（返回）某一筆異動時追加的紀錄：undo_of 是被反悔的那一筆的流水號
+  UNDO: { label: '反悔', tone: 'mute' },
 }
 
 export const TONE_CLASS = {
@@ -19,7 +21,7 @@ export const TONE_CLASS = {
 }
 
 /** 目前操作介面使用的異動類型（流水帳篩選用） */
-export const ACTIVE_ACTIONS = ['INBOUND', 'OUTBOUND', 'DAMAGE', 'TRANSFER']
+export const ACTIVE_ACTIONS = ['INBOUND', 'OUTBOUND', 'DAMAGE', 'TRANSFER', 'UNDO']
 
 /** 存放地點顯示文字；空白代表未指定 */
 export function locLabel(loc) {

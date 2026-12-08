@@ -1,4 +1,5 @@
-//! 庫存異動交易：入庫、出庫、調撥、盤點平倉、報廢、物品損壞、移除存放地點、把數量為 0 的列從清單移除。
+//! 庫存異動交易：入庫、出庫、調撥、盤點平倉、報廢、物品損壞、移除存放地點、把數量為 0 的列從清單移除、
+//! 反悔（返回）某一筆異動。
 //!
 //! 一筆交易的提交流程（run_transaction）：
 //!   1. 讀取商品、庫位、庫存、日誌，於記憶體中計算新庫存與新日誌
@@ -13,6 +14,9 @@
 //!   - config.json 的 removed_locations 記下移除時間：歷史紀錄不可修改，仍會提到這個地點，
 //!     前端依這個時間把它從「已使用過的存放地點」中隱藏；之後再用同一個名稱入庫就會重新出現
 //!   - remarks.json、row_order.json 裡這個地點的註記與排列位置跟著搬到新地點
+//!
+//! 反悔（UNDO）不會刪改原本的紀錄（歷史紀錄只增不改）：把數量加回去／扣回來，另外追加一筆類型為 UNDO 的紀錄，
+//! 它的 undo_of 寫著被反悔的那一筆的流水號。前端依 undo_of 把被反悔的紀錄排除在出貨列表與各種合計之外。
 
 use super::error::{AppError, AppResult};
 use super::storage::{self, file_path, read_array, write_json_atomic, PENDING_FILE};
@@ -46,6 +50,9 @@ pub struct LogEntry {
     pub balance_after: i64,
     pub reason: String,
     pub note: String,
+    /// 只有反悔（UNDO）的紀錄才有：被反悔的那一筆的流水號
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_of: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -120,6 +127,10 @@ pub enum TxRequest {
         #[serde(default)]
         location_id: Option<String>,
     },
+    /// 反悔（返回）某一筆入庫、出貨、損壞、報廢或移動地點：把數量加回去／扣回來，
+    /// 原本的紀錄不動，另外追加類型為 UNDO 的紀錄（undo_of＝被反悔的流水號）。
+    /// 移動地點一次是一出一入兩筆，給其中任何一筆的流水號都可以，兩筆一起反悔。
+    Undo { log_id: String },
 }
 
 #[derive(Serialize, Debug)]
@@ -287,7 +298,25 @@ impl LogBuilder<'_> {
             balance_after: after,
             reason,
             note,
+            undo_of: None,
         });
+    }
+
+    /// 反悔的紀錄：類型 UNDO，備註寫明原本是哪一筆
+    fn push_undo(&mut self, original: &str, label: &str, pid: &str, pname: &str, loc: &str, delta: i64, after: i64) {
+        self.push(
+            "UNDO",
+            pid,
+            pname,
+            loc,
+            delta,
+            after,
+            format!("反悔{label}"),
+            format!("原紀錄 {original}"),
+        );
+        if let Some(last) = self.out.last_mut() {
+            last.undo_of = Some(original.to_string());
+        }
     }
 }
 
@@ -589,6 +618,7 @@ pub fn compute(
                 return Err(AppError::not_found("清單上找不到這一列，可能已經移除"));
             }
         }
+        TxRequest::Undo { log_id } => undo(&ctx, &mut logs, inventory, existing_logs, log_id, now)?,
     }
 
     // 最後一道防線：任何庫位都不允許負數
@@ -599,6 +629,115 @@ pub fn compute(
         )));
     }
     Ok(logs.out)
+}
+
+/// 反悔某一筆異動（見 TxRequest::Undo）。原本的紀錄不動，數量加回去／扣回來，追加 UNDO 紀錄。
+fn undo(
+    ctx: &Ctx,
+    logs: &mut LogBuilder,
+    inventory: &mut Vec<InvRow>,
+    existing: &[Value],
+    log_id: &str,
+    now: &str,
+) -> AppResult<()> {
+    let idx = existing
+        .iter()
+        .position(|l| str_field(l, "id") == log_id)
+        .ok_or_else(|| AppError::not_found("找不到這筆紀錄，無法反悔"))?;
+    let already = |id: &str| existing.iter().any(|l| str_field(l, "undo_of") == id);
+    let delta_of = |l: &Value| l.get("delta").and_then(Value::as_i64).unwrap_or(0);
+    let target = &existing[idx];
+    let action = str_field(target, "action_type");
+    if action == "UNDO" {
+        return Err(AppError::invalid("這一筆本身就是反悔的紀錄，不能再反悔"));
+    }
+    if already(log_id) {
+        return Err(AppError::invalid("這筆紀錄已經反悔過了"));
+    }
+    let pid = str_field(target, "product_id");
+    let loc = str_field(target, "location_id");
+    let delta = delta_of(target);
+    let name = ctx.product_name(pid)?;
+    // 加回去：不可超過數量上限
+    let add_back = |inv: &[InvRow], l: &str, q: i64| {
+        qty_at(inv, pid, l)
+            .checked_add(q)
+            .filter(|v| *v <= MAX_QTY)
+            .ok_or_else(|| AppError::invalid("加回去之後數量過大"))
+    };
+
+    match action {
+        // 出貨、損壞、報廢：把那些數量加回原本的地點
+        "OUTBOUND" | "DAMAGE" | "SCRAP" if delta < 0 => {
+            let label = match action {
+                "OUTBOUND" => "出貨",
+                "DAMAGE" => "損壞",
+                _ => "報廢",
+            };
+            let after = add_back(inventory, loc, -delta)?;
+            set_qty(inventory, pid, loc, after, now, true);
+            logs.push_undo(log_id, label, pid, &name, loc, -delta, after);
+        }
+        // 入庫：把那些數量扣回來；已經出掉、不夠扣就不能反悔
+        "INBOUND" if delta > 0 => {
+            let before = qty_at(inventory, pid, loc);
+            if before < delta {
+                return Err(AppError::insufficient(format!(
+                    "「{}」只剩 {before} 件，這筆入庫的 {delta} 件已經有一部分不在了，無法反悔",
+                    loc_name(loc)
+                )));
+            }
+            let after = before - delta;
+            // 扣到 0：這一列如果是這筆入庫才出現的（之前沒有任何紀錄），就像沒入過庫一樣拿掉；否則留著（數量 0）
+            let had_row = existing[..idx]
+                .iter()
+                .any(|l| str_field(l, "product_id") == pid && str_field(l, "location_id") == loc);
+            set_qty(inventory, pid, loc, after, now, had_row);
+            logs.push_undo(log_id, "入庫", pid, &name, loc, -delta, after);
+        }
+        // 移動地點：一出一入兩筆相連（移出在前），兩筆一起反悔＝搬回原本的地點
+        "TRANSFER" if delta != 0 => {
+            let pair = if delta < 0 { idx + 1 } else { idx.wrapping_sub(1) };
+            let other = existing.get(pair).filter(|o| {
+                str_field(o, "action_type") == "TRANSFER"
+                    && str_field(o, "product_id") == pid
+                    && str_field(o, "timestamp") == str_field(target, "timestamp")
+                    && delta_of(o) == -delta
+            });
+            let Some(other) = other else {
+                return Err(AppError::invalid("找不到這次移動的另一筆紀錄，無法反悔"));
+            };
+            let (out_log, in_log) = if delta < 0 { (target, other) } else { (other, target) };
+            let (out_id, in_id) = (str_field(out_log, "id"), str_field(in_log, "id"));
+            if already(out_id) || already(in_id) {
+                return Err(AppError::invalid("這筆紀錄已經反悔過了"));
+            }
+            if str_field(out_log, "reason").starts_with("移除存放地點") {
+                return Err(AppError::invalid(
+                    "移除存放地點時的移動不能反悔；要搬回去請用「出庫/損壞」的「改變地點」",
+                ));
+            }
+            let (from, to, q) = (
+                str_field(out_log, "location_id"),
+                str_field(in_log, "location_id"),
+                delta.abs(),
+            );
+            let to_before = qty_at(inventory, pid, to);
+            if to_before < q {
+                return Err(AppError::insufficient(format!(
+                    "「{}」只剩 {to_before} 件，當初移過去的 {q} 件已經有一部分不在了，無法反悔",
+                    loc_name(to)
+                )));
+            }
+            let from_after = add_back(inventory, from, q)?;
+            set_qty(inventory, pid, to, to_before - q, now, false);
+            set_qty(inventory, pid, from, from_after, now, false);
+            logs.push_undo(in_id, "移動地點", pid, &name, to, -q, to_before - q);
+            logs.push_undo(out_id, "移動地點", pid, &name, from, q, from_after);
+        }
+        _ => return Err(AppError::invalid("這種紀錄不能反悔")),
+    }
+    Ok(())
 }
 
 fn required_reason(reason: &str, note: &str, label: &str) -> AppResult<(String, String)> {
@@ -1377,6 +1516,155 @@ mod tests {
         assert!(read_inventory(&dir).unwrap().is_empty());
         assert_eq!(read_array(&dir, "logs").unwrap().len(), 2);
         assert!(!file_path(&dir, PENDING_FILE).exists());
+    }
+
+    fn undo_tx(id: &str) -> TxRequest {
+        TxRequest::Undo { log_id: id.into() }
+    }
+    fn transfer_at(pid: &str, from: &str, to: &str, q: i64) -> TxRequest {
+        TxRequest::Transfer {
+            product_id: pid.into(),
+            from_location_id: from.into(),
+            to_location_id: to.into(),
+            quantity: q,
+            note: None,
+        }
+    }
+    /// 連續跑幾筆交易，日誌一路累積（像真的 logs.json 一樣）
+    fn step(tx: TxRequest, inv: &mut Vec<InvRow>, logs: &mut Vec<Value>) -> AppResult<Vec<LogEntry>> {
+        let out = run(tx, inv, logs)?;
+        logs.extend(out.iter().map(|l| serde_json::to_value(l).unwrap()));
+        Ok(out)
+    }
+
+    #[test]
+    fn undo_puts_stock_back_and_keeps_history() {
+        let (mut inv, mut logs) = (vec![], vec![]);
+        step(inbound_at("PROD-001", "2樓", 10), &mut inv, &mut logs).unwrap();
+        let shipped = step(outbound_at("PROD-001", "2樓", 10), &mut inv, &mut logs).unwrap();
+        assert_eq!(qty_at(&inv, "PROD-001", "2樓"), 0);
+
+        // 反悔出貨：數量加回原本的地點，多一筆 UNDO 紀錄指回原本那一筆
+        let out = step(undo_tx(&shipped[0].id), &mut inv, &mut logs).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].action_type.as_str(), out[0].delta, out[0].balance_after), ("UNDO", 10, 10));
+        assert_eq!(out[0].undo_of.as_deref(), Some(shipped[0].id.as_str()));
+        assert_eq!(out[0].reason, "反悔出貨");
+        assert_eq!(out[0].note, format!("原紀錄 {}", shipped[0].id));
+        assert_eq!(qty_at(&inv, "PROD-001", "2樓"), 10);
+        assert_eq!(inv.len(), 1);
+        // 原本的紀錄一字不動（一般紀錄也不會多出 undo_of 欄位），只多一筆
+        assert_eq!(logs.len(), 3);
+        assert_eq!(logs[1], serde_json::to_value(&shipped[0]).unwrap());
+        assert!(logs[0].get("undo_of").is_none() && logs[1].get("undo_of").is_none());
+        assert_eq!(logs[2]["undo_of"], json!(shipped[0].id));
+
+        // 已經反悔過、反悔的紀錄本身、找不到的流水號：都不行，庫存不變
+        assert_eq!(run(undo_tx(&shipped[0].id), &mut inv.clone(), &logs).unwrap_err().code, "INVALID_INPUT");
+        assert_eq!(run(undo_tx(&out[0].id), &mut inv.clone(), &logs).unwrap_err().code, "INVALID_INPUT");
+        assert_eq!(run(undo_tx("LOG-20000101-0001"), &mut inv.clone(), &logs).unwrap_err().code, "NOT_FOUND");
+
+        // 損壞也可以反悔
+        let dmg = TxRequest::Damage {
+            product_id: "PROD-001".into(),
+            location_id: "2樓".into(),
+            quantity: 3,
+            reason: "道具受損".into(),
+            note: String::new(),
+        };
+        let broken = step(dmg, &mut inv, &mut logs).unwrap();
+        let out = step(undo_tx(&broken[0].id), &mut inv, &mut logs).unwrap();
+        assert_eq!((out[0].delta, out[0].balance_after, out[0].reason.as_str()), (3, 10, "反悔損壞"));
+        // 加回去會超過數量上限：整筆中止
+        let again = step(outbound_at("PROD-001", "2樓", 5), &mut inv, &mut logs).unwrap();
+        step(inbound_at("PROD-001", "2樓", MAX_QTY - 5), &mut inv, &mut logs).unwrap();
+        assert_eq!(run(undo_tx(&again[0].id), &mut inv.clone(), &logs).unwrap_err().code, "INVALID_INPUT");
+    }
+
+    #[test]
+    fn undo_inbound_takes_stock_back_out() {
+        // 新品項第一次入庫就反悔：那一列像沒入過庫一樣不見
+        let (mut inv, mut logs) = (vec![], vec![]);
+        let first = step(inbound_at("PROD-001", "", 8), &mut inv, &mut logs).unwrap();
+        let out = step(undo_tx(&first[0].id), &mut inv, &mut logs).unwrap();
+        assert_eq!((out[0].action_type.as_str(), out[0].delta, out[0].balance_after), ("UNDO", -8, 0));
+        assert_eq!(out[0].reason, "反悔入庫");
+        assert!(inv.is_empty());
+
+        // 之前就有紀錄的列：扣到 0 之後留在清單上
+        let (mut inv, mut logs) = (vec![], vec![]);
+        step(inbound_at("PROD-001", "", 5), &mut inv, &mut logs).unwrap();
+        step(outbound_at("PROD-001", "", 5), &mut inv, &mut logs).unwrap();
+        let again = step(inbound_at("PROD-001", "", 3), &mut inv, &mut logs).unwrap();
+        step(undo_tx(&again[0].id), &mut inv, &mut logs).unwrap();
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0].quantity, 0);
+
+        // 入庫的東西已經出掉一部分：不能反悔，庫存不變
+        let more = step(inbound_at("PROD-001", "", 6), &mut inv, &mut logs).unwrap();
+        step(outbound_at("PROD-001", "", 4), &mut inv, &mut logs).unwrap();
+        let mut copy = inv.clone();
+        assert_eq!(run(undo_tx(&more[0].id), &mut copy, &logs).unwrap_err().code, "INSUFFICIENT_STOCK");
+        assert_eq!(qty_at(&inv, "PROD-001", ""), 2);
+    }
+
+    #[test]
+    fn undo_transfer_moves_stock_back() {
+        let (mut inv, mut logs) = (vec![], vec![]);
+        step(inbound_at("PROD-001", "A 櫃", 10), &mut inv, &mut logs).unwrap();
+        let moved = step(transfer_at("PROD-001", "A 櫃", "B 櫃", 4), &mut inv, &mut logs).unwrap();
+        assert_eq!(moved.len(), 2);
+
+        // 給移入那一筆的流水號也可以：兩筆一起反悔，東西搬回原本的地點
+        let out = step(undo_tx(&moved[1].id), &mut inv, &mut logs).unwrap();
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|l| l.action_type == "UNDO" && l.reason == "反悔移動地點"));
+        assert_eq!((out[0].location_id.as_str(), out[0].delta, out[0].balance_after), ("B 櫃", -4, 0));
+        assert_eq!((out[1].location_id.as_str(), out[1].delta, out[1].balance_after), ("A 櫃", 4, 10));
+        assert_eq!(out[0].undo_of.as_deref(), Some(moved[1].id.as_str()));
+        assert_eq!(out[1].undo_of.as_deref(), Some(moved[0].id.as_str()));
+        assert_eq!(inv.len(), 1);
+        assert_eq!(qty_at(&inv, "PROD-001", "A 櫃"), 10);
+        // 另一半也算反悔過了
+        assert_eq!(run(undo_tx(&moved[0].id), &mut inv.clone(), &logs).unwrap_err().code, "INVALID_INPUT");
+
+        // 移過去的東西已經出掉一部分：不能反悔
+        let moved = step(transfer_at("PROD-001", "A 櫃", "B 櫃", 4), &mut inv, &mut logs).unwrap();
+        step(outbound_at("PROD-001", "B 櫃", 1), &mut inv, &mut logs).unwrap();
+        assert_eq!(run(undo_tx(&moved[0].id), &mut inv.clone(), &logs).unwrap_err().code, "INSUFFICIENT_STOCK");
+
+        // 移除存放地點造成的移動不能反悔
+        let removed = step(remove_loc("B 櫃", ""), &mut inv, &mut logs).unwrap();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(run(undo_tx(&removed[0].id), &mut inv.clone(), &logs).unwrap_err().code, "INVALID_INPUT");
+        assert_eq!(run(undo_tx(&removed[1].id), &mut inv.clone(), &logs).unwrap_err().code, "INVALID_INPUT");
+    }
+
+    #[test]
+    fn undo_payload_and_transaction() {
+        let tx: TxRequest = serde_json::from_value(json!({ "kind": "UNDO", "log_id": "LOG-20261013-0002" })).unwrap();
+        assert!(matches!(tx, TxRequest::Undo { ref log_id } if log_id == "LOG-20261013-0002"));
+
+        // 寫到檔案：logs.json 只增不改，inventory.json 的數量回來
+        let root = crate::engine::storage::tests_support::temp_root("undo");
+        create_project(&root, "p").unwrap();
+        let dir = project_dir(&root, "p").unwrap();
+        let (p, _) = master();
+        write_json_atomic(&dir, "products", &Value::Array(p), true).unwrap();
+        run_transaction(&dir, &inbound_at("PROD-001", "", 6)).unwrap();
+        let shipped = run_transaction(&dir, &outbound_at("PROD-001", "", 6)).unwrap();
+        let before = read_array(&dir, "logs").unwrap();
+        let out = run_transaction(&dir, &undo_tx(&shipped.new_logs[0].id)).unwrap();
+        assert_eq!(out.new_logs.len(), 1);
+        assert_eq!(read_inventory(&dir).unwrap()[0].quantity, 6);
+        let after = read_array(&dir, "logs").unwrap();
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[..2], before[..]);
+        assert_eq!(after[2]["action_type"], json!("UNDO"));
+        assert_eq!(after[2]["undo_of"], json!(shipped.new_logs[0].id));
+        assert!(!file_path(&dir, PENDING_FILE).exists());
+        // 同一筆不能反悔兩次
+        assert_eq!(run_transaction(&dir, &undo_tx(&shipped.new_logs[0].id)).unwrap_err().code, "INVALID_INPUT");
     }
 
     fn remove_loc(from: &str, to: &str) -> TxRequest {
