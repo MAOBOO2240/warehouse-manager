@@ -40,6 +40,13 @@ export function fmtTime(iso) {
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+/** ISO 時間 → 本機「14:30」（已經依日期分組的清單用） */
+export function fmtClock(iso) {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
 /** ISO 時間 → 本機日期「2026-10-13」（日期篩選用） */
 export function localDate(iso) {
   const d = new Date(iso)

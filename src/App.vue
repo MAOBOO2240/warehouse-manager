@@ -9,6 +9,7 @@ import DashboardView from './views/DashboardView.vue'
 import InboundView from './views/InboundView.vue'
 import OutboundView from './views/OutboundView.vue'
 import InventoryView from './views/InventoryView.vue'
+import ShipmentsView from './views/ShipmentsView.vue'
 import LogsView from './views/LogsView.vue'
 import { useProjectStore } from './stores/project'
 import { useUiStore } from './stores/ui'
@@ -23,6 +24,7 @@ const views = {
   inbound: InboundView,
   outbound: OutboundView,
   inventory: InventoryView,
+  shipments: ShipmentsView,
   logs: LogsView,
 }
 const view = computed(() => views[ui.page] ?? DashboardView)

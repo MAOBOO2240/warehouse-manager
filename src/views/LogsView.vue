@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, ref } from 'vue'
 import PageHeader from '../components/PageHeader.vue'
 import ActionBadge from '../components/ActionBadge.vue'
 import DateField from '../components/DateField.vue'
@@ -9,6 +9,7 @@ import { useUiStore } from '../stores/ui'
 import { useProjectStore } from '../stores/project'
 import { ACTIONS, ACTIVE_ACTIONS, actionLabel, fmtDelta, fmtInt, fmtTime, localDate, locLabel, todayStamp } from '../utils/format'
 import { saveCsv } from '../utils/csv'
+import { dayText, useDayLabels, useTextClamp } from '../composables/useLogList'
 
 const stock = useStockStore()
 const ui = useUiStore()
@@ -83,27 +84,7 @@ const summary = computed(() => {
 })
 
 /* ---- 依日期分組：每一天開頭一條色帶，寫日期、星期與當天筆數 ---- */
-// 「今天／昨天」的標示：程式一直開著、過了午夜也要跟著換，所以每分鐘對一次時間
-const now = ref(Date.now())
-let clock = 0
-onMounted(() => (clock = setInterval(() => (now.value = Date.now()), 60_000)))
-onBeforeUnmount(() => clearInterval(clock))
-function dayFromNow(shift) {
-  const d = new Date(now.value)
-  d.setDate(d.getDate() + shift)
-  return localDate(d.toISOString())
-}
-const today = computed(() => dayFromNow(0))
-const yesterday = computed(() => dayFromNow(-1))
-
-const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六']
-/** 本機日期「2026-11-17」→「2026/11/17（二）」 */
-function dayText(day) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day)
-  if (!m) return '日期不明'
-  const weekday = WEEKDAYS[new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getDay()]
-  return `${m[1]}/${m[2]}/${m[3]}（${weekday}）`
-}
+const { dayTag } = useDayLabels()
 
 /**
  * 畫面上的列（最新的在前，最多 DISPLAY_LIMIT 筆）依本機日期分組。
@@ -117,8 +98,7 @@ const groups = computed(() => {
     const day = localDate(l.timestamp)
     if (!g || g.day !== day) {
       if (left <= 0) break
-      const tag = day === today.value ? '今天' : day === yesterday.value ? '昨天' : ''
-      g = { key: l.id, day, label: dayText(day), tag, rows: [], total: 0 }
+      g = { key: l.id, day, label: dayText(day), tag: dayTag(day), rows: [], total: 0 }
       out.push(g)
     }
     g.total += 1
@@ -132,68 +112,7 @@ const groups = computed(() => {
 
 /* ---- 太長的品項名稱、原因、備註先截成兩行；真的被截到的那一列會多一顆「展開全文」，點一下整列展開 ---- */
 const scroller = ref(null)
-const clamped = shallowRef(new Set()) // 有文字被截短的列（流水號）
-const opened = shallowRef(new Set()) // 已展開的列
-const CLAMP = 'line-clamp-2'
-const clampOf = (id) => (opened.value.has(id) ? '' : CLAMP)
-
-/**
- * 找出哪幾列的文字真的被截短了。被截掉的部分，各版本的瀏覽器核心量法不一樣，
- * 所以另外排一份「不截短、一樣寬」的文字來比高度（兩邊都是未縮放的 CSS px，不受文字大小設定影響）。
- */
-function measure() {
-  const root = scroller.value
-  if (!root) return
-  // 字數 × 字寬還排不滿一行的一定沒被截，不用量
-  const els = [...root.querySelectorAll('[data-clamp]')].filter(
-    (el) => !opened.value.has(el.dataset.clamp) && el.textContent.length * 15 > el.clientWidth,
-  )
-  const next = new Set()
-  if (els.length) {
-    const box = document.createElement('div')
-    box.style.cssText = 'position:fixed;top:0;left:-99999px;visibility:hidden;pointer-events:none'
-    const copies = els.map((el) => {
-      const copy = document.createElement('div')
-      copy.className = el.className.replace(CLAMP, '')
-      // 窄 1px：寧可多出現一顆按鈕，也不要漏掉剛好被截到的
-      copy.style.width = `${Math.max(1, el.clientWidth - 1)}px`
-      copy.textContent = el.textContent
-      box.appendChild(copy)
-      return copy
-    })
-    document.body.appendChild(box)
-    els.forEach((el, i) => {
-      if (copies[i].offsetHeight > el.clientHeight + 1) next.add(el.dataset.clamp)
-    })
-    box.remove()
-  }
-  const prev = clamped.value
-  if (next.size !== prev.size || [...next].some((id) => !prev.has(id))) clamped.value = next
-}
-
-function toggle(id) {
-  const next = new Set(opened.value)
-  if (!next.delete(id)) next.add(id)
-  opened.value = next
-}
-
-// 內容換了、展開或收合之後重新量；視窗或文字大小改變時欄寬會變，也要重新量
-watch([groups, opened], measure, { flush: 'post' })
-let ro = null
-let raf = 0
-onMounted(() => {
-  measure()
-  if (typeof ResizeObserver === 'undefined' || !scroller.value) return
-  ro = new ResizeObserver(() => {
-    cancelAnimationFrame(raf)
-    raf = requestAnimationFrame(measure)
-  })
-  ro.observe(scroller.value)
-})
-onBeforeUnmount(() => {
-  ro?.disconnect()
-  cancelAnimationFrame(raf)
-})
+const { clamped, opened, clampOf, toggle } = useTextClamp(scroller, groups)
 
 async function exportCsv() {
   try {
